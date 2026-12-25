@@ -17,7 +17,7 @@ float Max31855Thermocouple::read() { return isErrorState() ? 0.0f : temperature;
 bool Max31855Thermocouple::isErrorState() { return temperature <= 0 || errorCount >= MAX31855_MAX_ERRORS; }
 
 void Max31855Thermocouple::setup() {
-    SPI.begin();
+    // Software SPI on our own pins; starting the hardware bus would claim GPIO11-13, which carry the display UART.
     pinMode(csPin, OUTPUT);
     digitalWrite(csPin, HIGH);
     max31855->begin();
@@ -65,7 +65,7 @@ void Max31855Thermocouple::loop() {
 
     auto copyWindow = slidingWindow;
     std::sort(copyWindow.begin(), copyWindow.end());
-    temperature = copyWindow[MAX31855_WINDOW_SIZE/2];
+    temperature = copyWindow[MAX31855_WINDOW_SIZE / 2];
 
     ESP_LOGV(LOG_TAG, "Updated temperature: %2f, original: %2f\n", temperature, temp);
     callback(temperature);

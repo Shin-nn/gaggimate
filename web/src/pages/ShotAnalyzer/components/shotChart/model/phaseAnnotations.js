@@ -4,14 +4,13 @@ import { faClock } from '@fortawesome/free-solid-svg-icons/faClock';
 import { faDroplet } from '@fortawesome/free-solid-svg-icons/faDroplet';
 import { faFaucet } from '@fortawesome/free-solid-svg-icons/faFaucet';
 import { faGauge } from '@fortawesome/free-solid-svg-icons/faGauge';
+import { faPercent } from '@fortawesome/free-solid-svg-icons/faPercent';
 import { faScaleBalanced } from '@fortawesome/free-solid-svg-icons/faScaleBalanced';
 import { faTriangleExclamation } from '@fortawesome/free-solid-svg-icons/faTriangleExclamation';
 import { getPhaseName } from '../helpers';
 import { getDisplayStopReasonParts } from '../../../utils/analyzerUtils';
-
-function isWeightStopType(type) {
-  return type === 'weight' || type === 'volumetric';
-}
+import { getLastNonExtendedIndex } from '../../../services/analyzer/weightRate';
+import { isWeightType } from '../../../services/analyzer/exitReasons.js';
 
 function getRecordedStopActualValue(phase) {
   if (phase?.exit?.source !== 'recorded') return null;
@@ -27,9 +26,11 @@ function getStopActualValue(phase, exitType) {
   if (recordedValue != null) return recordedValue;
 
   let calcValue = phase.targetCalcValues?.[exitType]?.value;
-  if (!Number.isFinite(Number(calcValue)) && isWeightStopType(exitType)) {
-    const altType = exitType === 'weight' ? 'volumetric' : 'weight';
-    calcValue = phase.targetCalcValues?.[altType]?.value;
+  if (!Number.isFinite(Number(calcValue)) && isWeightType(exitType)) {
+    const altType = ['volumetric', 'weight', 'ratio'].find(
+      type => type !== exitType && phase.targetCalcValues?.[type],
+    );
+    calcValue = altType ? phase.targetCalcValues[altType].value : undefined;
   }
   if (Number.isFinite(Number(calcValue))) return Number(calcValue);
 
@@ -37,7 +38,7 @@ function getStopActualValue(phase, exitType) {
   if (phase.skipped) return null;
 
   if (exitType === 'duration') return Number(phase.duration);
-  if (isWeightStopType(exitType)) {
+  if (isWeightType(exitType)) {
     const predictedWeight = Number(phase.prediction?.finalWeight);
     if (Number.isFinite(predictedWeight)) return predictedWeight;
     return Number(phase.weight);
@@ -55,7 +56,7 @@ function getStopTargetValue(phase, exitType) {
 
   const targets = Array.isArray(phase.profilePhase.targets) ? phase.profilePhase.targets : [];
   const target = targets.find(candidate => {
-    if (isWeightStopType(exitType)) return isWeightStopType(candidate?.type);
+    if (isWeightType(exitType)) return isWeightType(candidate?.type);
     return candidate?.type === exitType;
   });
   return target?.value ?? null;
@@ -63,7 +64,7 @@ function getStopTargetValue(phase, exitType) {
 
 function getStopUnit(exitType) {
   if (exitType === 'duration') return 's';
-  if (isWeightStopType(exitType)) return 'g';
+  if (isWeightType(exitType)) return 'g';
   if (exitType === 'pumped') return 'ml';
   if (exitType === 'pressure') return 'bar';
   if (exitType === 'flow') return 'ml/s';
@@ -147,17 +148,6 @@ function buildPhaseNumberResolver(results) {
   };
 }
 
-function findLastWeightSample(samples) {
-  for (let i = samples.length - 1; i >= 0; i -= 1) {
-    const sample = samples[i];
-    const weightValue = Number(sample?.v);
-    if (!sample?.systemInfo?.extendedRecording && Number.isFinite(weightValue) && weightValue > 0) {
-      return sample;
-    }
-  }
-  return null;
-}
-
 function getStopBadgePadding(phaseNumber) {
   const digitCount = String(Math.max(0, Number(phaseNumber) || 0)).length;
   return {
@@ -174,6 +164,7 @@ const STOP_ICON_BY_TYPE = {
   flow: faFaucet,
   weight: faScaleBalanced,
   volumetric: faScaleBalanced,
+  ratio: faPercent,
   duration: faClock,
   pumped: faDroplet,
   safety: faTriangleExclamation,
@@ -259,17 +250,6 @@ const MAIN_STOP_SAMPLE_KEY_BY_EXIT_TYPE = {
   pumped: 'fl',
 };
 
-function getStopReferenceSample({
-  finalWeightSample,
-  isWeightStop,
-  samples,
-  stopSample,
-  useFinalSample,
-}) {
-  if (!useFinalSample || !isWeightStop) return stopSample;
-  return finalWeightSample || samples.at(-1) || null;
-}
-
 function getMainStopYValue(exitType, refSample, samples) {
   const sampleKey = MAIN_STOP_SAMPLE_KEY_BY_EXIT_TYPE[exitType];
   if (sampleKey) return refSample?.[sampleKey] ?? 0;
@@ -279,31 +259,18 @@ function getMainStopYValue(exitType, refSample, samples) {
   return 0;
 }
 
-function getStopPosition({
-  exitType,
-  stopSample,
-  samples,
-  finalWeightSample = null,
-  useFinalSample = false,
-}) {
-  const isWeightStop = isWeightStopType(exitType);
-  const refSample = getStopReferenceSample({
-    finalWeightSample,
-    isWeightStop,
-    samples,
-    stopSample,
-    useFinalSample,
-  });
+function getStopPosition({ exitType, stopSample, samples }) {
+  const isWeightStop = isWeightType(exitType);
 
   if (isWeightStop) {
     return {
-      yValue: refSample?.v ?? 0,
+      yValue: stopSample?.v ?? 0,
       yScaleID: 'yWeight',
     };
   }
 
   return {
-    yValue: getMainStopYValue(exitType, refSample, samples),
+    yValue: getMainStopYValue(exitType, stopSample, samples),
     yScaleID: 'yMain',
   };
 }
@@ -617,13 +584,12 @@ function addFinalWeightStopLines({ phaseAnnotations, stopTimeSec, yScaleID, yVal
   };
 }
 
-function resolveFinalStopAnnotationContext({
-  finalWeightSample,
-  maxTime,
-  resolvePhaseNumber,
-  results,
-  samples,
-}) {
+function getLastPhaseStopSample(samples) {
+  const lastNonExtendedIndex = getLastNonExtendedIndex(samples);
+  return lastNonExtendedIndex >= 0 ? samples[lastNonExtendedIndex] : samples.at(-1) || null;
+}
+
+function resolveFinalStopAnnotationContext({ maxTime, resolvePhaseNumber, results, samples }) {
   const resultPhases = Array.isArray(results?.phases) ? results.phases : [];
   if (resultPhases.length === 0) return null;
 
@@ -631,16 +597,15 @@ function resolveFinalStopAnnotationContext({
   if (!lastPhase?.exit?.reason) return null;
 
   const exitType = lastPhase.exit.type || '';
-  const isWeightStop = isWeightStopType(exitType);
-  const stopTimeSec =
-    isWeightStop && finalWeightSample ? (finalWeightSample.t ?? 0) / 1000 : maxTime;
-  const refSample = samples.at(-1) || null;
+  const isWeightStop = isWeightType(exitType);
+  const lastPhaseStopSample = getLastPhaseStopSample(samples);
+  const stopTimeMs = Number(lastPhaseStopSample?.t);
+  const stopTimeSec = isWeightStop && Number.isFinite(stopTimeMs) ? stopTimeMs / 1000 : maxTime;
+  const refSample = isWeightStop ? lastPhaseStopSample : samples.at(-1) || null;
   const position = getStopPosition({
     exitType,
     stopSample: refSample,
     samples,
-    finalWeightSample,
-    useFinalSample: true,
   });
   const lastPhaseNum = resolvePhaseNumber(
     lastPhase.number,
@@ -664,12 +629,10 @@ function addFinalStopAnnotations({
   samples,
   maxTime,
   visibility,
-  finalWeightSample,
   resolvePhaseNumber,
   colors,
 }) {
   const context = resolveFinalStopAnnotationContext({
-    finalWeightSample,
     maxTime,
     resolvePhaseNumber,
     results,
@@ -790,7 +753,6 @@ export function buildPhaseAnnotations({
   stopIconOverlays = [],
 }) {
   const phaseAnnotations = {};
-  const finalWeightSample = findLastWeightSample(samples);
   const resolvePhaseNumber = buildPhaseNumberResolver(results);
   const hasPhaseTransitions =
     Array.isArray(shotData?.phaseTransitions) && shotData.phaseTransitions.length > 0;
@@ -835,7 +797,6 @@ export function buildPhaseAnnotations({
     samples,
     maxTime,
     visibility,
-    finalWeightSample,
     resolvePhaseNumber,
     colors,
   });
